@@ -1,3 +1,30 @@
+0.3.6.3d – 2026-10-29
+- Fixed late ACC track activation: graphics reader now starts when a selected track's
+  metadata and fastlane are loaded after identity recognition, not only at startup.
+- Show per-track Names / AI local file readiness in the download dialog.
+- Explain missing track prerequisites in main window; recognize explicit COTA name.
+- Added offline regression tests for COTA activation without loading Qt or ACC.
+
+0.3.6.3c — 2026-10-29
+- RaceIQ Hungaroring slug corrected: hungaroring -> budapest.
+- Support strictly validated grouped corners (RaceIQ covers), e.g. t3-4 and t16-17-18.
+- Preserve unknown/mismatching metadata rejection and existing local track preferences.
+- Add regression tests for grouped segments, source URL paths, and fail-closed validation.
+
+0.3.6.3b (2026-10-29) - TRACK LIST CONTRAST + CONFIGURABLE METADATA SOURCE
+- Explicit dark checkbox labels on light ACC track selection panel.
+- User-editable HTTPS metadata source URL; original RaceIQ URL remains default.
+- Local settings persist URL; legacy CLI also honors it; opt-in downloads only.
+- No changes to ACC reader, HUD rendering, driving scores or telemetry.
+- 234 offline tests: no failures (11 platform/Qt tests skipped in Linux runtime).
+
+0.3.6.1 – PERSISTENT LINE COACH MEMORY (2026-10-27)
+- Last and fastest complete named corner saved per explicit car + N24 geometry profile.
+- JSON in data/line_coach_memory.json; atomic timer/quit flush; first turn after restart can grade.
+- No changes to HUD alpha, scoring, ACC shared memory readers or pedal filters.
+
+0.3.6 (2026-10-27) – Optional Line Coach Mini HUD: short green/orange/red relative in-session corner comparison, same transparent alpha window; requires two full aligned passes per corner. Existing ACC readers, braking score and overlap filter unchanged. Offline preview and tests added.
+
 0.2.5.1 (2026-10-20): Quicker final HUD after corners. Observation 3.0 -> 2.6 s; steady display 0.48 -> 0.24 s. Controls, colors, scoring formulas and memory reader unchanged. 68/68 private replays matched previous results.
 0.2.4.1 – Scoring hotfix
 - Initial progressive brake application is NO LONGER incorrectly counted as brake reapplications.

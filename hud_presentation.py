@@ -6,6 +6,8 @@ line / apex detector. Display only after a stable straight-ish interval.
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
+from hud_bar_model import extract_bars, sanitize_score
+from corner_index import INDEX_VERSION
 
 # Only post-release observation and display gate are shortened. These do NOT
 # change the mathematical scoring criteria or the ACC mapping reader.
@@ -35,9 +37,15 @@ class HUDMessage:
     number_color: str
     text_color: str
     corner_name: str = ''  # optional experimental, validated name
+    index_value: Optional[float] = None  # the ONE decimal overall mean
+    bars: tuple = ()  # B, S&B, Y, E, R; None = no evidence
 
     @property
     def number(self) -> str:
+        if self.index_value is not None:
+            value = sanitize_score(self.index_value)
+            if value is not None and self.grade is not None:
+                return f'{value:.1f}'
         return '–' if self.grade is None else str(self.grade)
 
 
@@ -76,7 +84,12 @@ def describe(coaching) -> HUDMessage:
     else:
         # Conservative fallback for any future or unrecognized diagnosis.
         phrase, color = 'Review braking technique', CAUTION if score else NEUTRAL
-    return HUDMessage(score, phrase, SCORE_COLORS[score], color)
+    # Accept bar geometry only from the matching, versioned measured index.
+    verified = evidence.get('index_version') == INDEX_VERSION and score is not None
+    idx = sanitize_score(evidence.get('index_1to5')) if verified else None
+    bars = extract_bars(evidence.get('index_components')) if idx is not None else ()
+    return HUDMessage(score, phrase, SCORE_COLORS[score], color,
+                      index_value=idx, bars=bars)
 
 
 def safe_straight(sample) -> bool:

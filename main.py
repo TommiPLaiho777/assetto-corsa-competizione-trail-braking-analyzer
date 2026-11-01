@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from PyQt5.QtCore import Qt, QTimer, QSettings
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QMainWindow,
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                              QMessageBox, QPushButton, QVBoxLayout, QWidget)
 import pyqtgraph as pg
 
@@ -34,6 +35,12 @@ from pedal_overlap import PedalOverlapMonitor
 from pedal_blip_filter import DownshiftBlipFilter
 from overlap_session_stats import OverlapSessionStats
 from line_recorder import LineRecorder
+from line_hud_coach import LineHUDCoach
+from line_coach_memory import LineCoachMemory
+from track_metadata_store import TrackMetadataStore
+from track_registry import BY_ID, normalize_track
+from track_manager_dialog import TrackManagerDialog
+from acc_static_reader import ACCStaticReader
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -45,7 +52,7 @@ class TrailBrakingApp(QMainWindow):
     def __init__(self, mode: str = "demo"):
         super().__init__()
         self.mode = mode
-        self.setWindowTitle(f"Advanced Trail Braking 0.3.5.2 | {mode.upper()} rotation coach")
+        self.setWindowTitle(f"Advanced Trail Braking 0.3.6.3f | {mode.upper()} rotation coach")
         # Safety hotfix: do not force an overlay above the DirectX game.
         # Use normal desktop/windowed layout during initial validation.
         self.resize(550, 720)
@@ -62,6 +69,12 @@ class TrailBrakingApp(QMainWindow):
         self.pedal_blip_filter = DownshiftBlipFilter()
         self.overlap_session = OverlapSessionStats()
         self.line_recorder = LineRecorder(DATA_DIR)
+        self.line_hud_coach = LineHUDCoach()
+        self.line_memory = None
+        self.track_store = TrackMetadataStore()
+        self.static_reader = ACCStaticReader(acc_process_running) if mode == 'live' else None
+        self._active_track = None
+        self._identity = None
         self._line_recorder_status_at = 0.0
         central = QWidget()
         central.setObjectName('MainCentral')
@@ -82,6 +95,16 @@ class TrailBrakingApp(QMainWindow):
         self.check_on_top.setChecked(self.settings.value('detailsAlwaysOnTop', False, type=bool))
         self.check_on_top.toggled.connect(self.set_details_on_top)
         layout.addWidget(self.check_on_top)
+        # A/B test usability without cluttering the HUD itself.
+        self.check_corner_bars = QCheckBox('Show 5 corner index bars in Mini HUD (B / S&B / Y / E / R)')
+        self.check_corner_bars.setToolTip(
+            'Five static indicators of measured corner performance; R stays empty until '
+            'a validated same-corner repeatability model exists. The only numeric HUD '
+            'readout is the overall index. No background or animation.')
+        self.check_corner_bars.setChecked(self.settings.value('showCornerBars', True, type=bool))
+        self.mini_hud.set_bars_visible(self.check_corner_bars.isChecked())
+        self.check_corner_bars.toggled.connect(self._set_corner_bars_visible)
+        layout.addWidget(self.check_corner_bars)
         self.check_pedal_overlap = QCheckBox('Pedal overlap light (experimental)')
         self.check_pedal_overlap.setToolTip('Red: significant gas+brake overlap. Short overlaps only counted as micro. Verified downshift blips filtered. Grades unchanged.')
         self.check_pedal_overlap.setChecked(self.settings.value('pedalOverlapEnabled', True, type=bool))
@@ -118,6 +141,35 @@ class TrailBrakingApp(QMainWindow):
         self.line_recorder_status.setWordWrap(True)
         self.line_recorder_status.setStyleSheet('color: #afd7c8; padding: 3px;')
         layout.addWidget(self.line_recorder_status)
+        self.check_line_coach = QCheckBox('Line Coach in Mini HUD (experimental)')
+        self.check_line_coach.setToolTip(
+            'After an entire named corner, compare time, exit speed and the '
+            'path to your own fastest OBSERVED passage. With car profile, '
+            'the baseline can survive program restarts. '
+            'Green=good relative to you, orange=review, red=clear time loss '
+            'plus geometric/exit evidence. Not a grip-limit or perfect-line grade. '
+            'Without a saved baseline the first complete passage is silent. '
+            'No AI-line penalty.')
+        self.check_line_coach.setChecked(
+            self.mode == 'live' and self.settings.value('lineCoachEnabled', True, type=bool))
+        self.check_line_coach.setEnabled(self.mode == 'live')
+        self.check_line_coach.toggled.connect(self._set_line_coach_enabled)
+        layout.addWidget(self.check_line_coach)
+        self.line_car_profile = QLineEdit()
+        self.line_car_profile.setPlaceholderText('ACC car: detected automatically (manual fallback if unavailable)')
+        self.line_car_profile.setMaxLength(80)
+        self.line_car_profile.setText('' if self.mode == 'live' else self.settings.value('lineCoachCarProfile', '', type=str))
+        self.line_car_profile.setToolTip(
+            'ACC car model is read automatically from read-only static shared memory. '
+            'If unavailable, a manual fallback works; without a known car, only session comparisons are used.')
+        self.line_car_profile.setStyleSheet(
+            'background: #263746; color: white; padding: 5px; border: 1px solid #4d6575;')
+        self.line_car_profile.setEnabled(self.mode == 'live')
+        self.line_car_profile.editingFinished.connect(self._configure_line_memory)
+        layout.addWidget(self.line_car_profile)
+        self.line_memory_status = QLabel('Line memory: waiting for ACC car and track')
+        self.line_memory_status.setStyleSheet('color: #a8c6d4; padding: 2px;')
+        layout.addWidget(self.line_memory_status)
 
         self.status = QLabel("SAFE DEMO – synthetic data only" if mode == "demo"
                              else "LIVE EXPERIMENTAL – waiting for ACC physics data")
@@ -127,6 +179,9 @@ class TrailBrakingApp(QMainWindow):
         self.corner_status.setWordWrap(True)
         self.corner_status.setStyleSheet('color: #b0ccdf; padding: 3px;')
         layout.addWidget(self.corner_status)
+        self.btn_tracks = QPushButton('Select ACC tracks / download corner names…')
+        self.btn_tracks.clicked.connect(self.open_track_manager)
+        layout.addWidget(self.btn_tracks)
         self.rating = QLabel("– / 5")
         self.rating.setAlignment(Qt.AlignCenter)
         self.rating.setStyleSheet("font-size: 36px; font-weight: 700; color: #f1c40f;")
@@ -142,7 +197,7 @@ class TrailBrakingApp(QMainWindow):
 
         # Primary 0.2.4 coaching: immediate preliminary grade, refined after exit.
         # Legacy 0.2.2 and 0.2.3 shadow are logged separately for comparison.
-        self.coaching_status = QLabel("ADVANCED 0.2.4.1: waiting for first braking event")
+        self.coaching_status = QLabel("CORNER INDEX 0.3.6.3f: waiting for first braking event")
         self.coaching_status.setWordWrap(True)
         self.coaching_status.setStyleSheet("background: #253b49; color: #bfe5fb; padding: 9px;")
         layout.addWidget(self.coaching_status)
@@ -184,35 +239,34 @@ class TrailBrakingApp(QMainWindow):
         self._corner_gate = None
         self._event_corner = None
         self._last_corner_status_at = 0.
-        # This is OPTIONAL; no change to the working score, HUD rhythm, or
-        # physics reader. No internet access during live driving.
+        # No network calls on launch or while driving. The previously working
+        # N24 metadata is a safe legacy fallback until ACC static track identity
+        # is available. Geometric gating still protects all displayed names.
         if self.mode == 'live':
-            try:
-                catalog = CornerCatalog.load()
-                path_file = META_DIR / CONFIG_FILE
-                if catalog is not None and path_file.is_file():
-                    original_ai = Path(path_file.read_text(encoding='utf-8').strip())
-                    reference = FastlaneReference.load_v8(original_ai)
-                    if len(reference.xyz) != 5046:
-                        raise ValueError('Not the validated Nurburgring 24h AI route')
-                    self._corner_gate = CornerNameGate(catalog, reference)
-                    self.corner_status.setText('Corner names: metadata loaded; waiting for live position alignment')
-                else:
-                    self.corner_status.setText('Corner names OFF: run download_corner_metadata.bat and configure_fastlane.bat')
-            except (OSError, ValueError, TypeError) as exc:
-                self.corner_status.setText(f'Corner names OFF: {exc}')
-            # Always allow the independent recorder to receive live XYZ, even
-            # when RaceIQ/fastlane corner metadata has not been configured.
-            # Reuse ONE graphics reader for names and recording.
-            if self._corner_gate is not None or self.check_line_recorder.isChecked():
+            selected=self.track_store.settings()['selected']
+            if selected == ['nurburgring_24h']:
+                self._set_active_track('nurburgring_24h')
+            if (self._corner_reader is None and
+                    (self._corner_gate is not None or self.check_line_recorder.isChecked()
+                     or self.check_line_coach.isChecked())):
                 self._corner_reader = GraphicsReader(acc_process_running)
         else:
             self.corner_status.setText('Corner names: demo never attaches ACC graphics')
+        self._configure_line_memory()
+        # The static page is polled outside the 25 Hz scoring/HUD path.
+        self.identity_timer = QTimer(self)
+        self.identity_timer.timeout.connect(self._refresh_identity)
+        if self.mode == 'live':
+            self.identity_timer.start(2500)
         self._offline_since = None
         self.tracker = EventTracker(post_seconds=POST_RELEASE_OBSERVATION_S)
         self.stats = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.on_tick)
+        # Disk I/O never runs inside the 25 Hz ACC / Mini HUD tick.
+        self.line_memory_timer = QTimer(self)
+        self.line_memory_timer.timeout.connect(self._flush_line_memory)
+        self.line_memory_timer.start(5000)
         self._last_draw = 0.0
         self.timer.start(40)  # 25Hz, reducing UI work during ACC tests.
         if self.check_on_top.isChecked():
@@ -220,6 +274,10 @@ class TrailBrakingApp(QMainWindow):
         # No need to expose the full analysis panel during driving.
         self.mini_hud.clear_message()
         self.mini_hud.show()
+
+    def _set_corner_bars_visible(self, enabled):
+        self.settings.setValue('showCornerBars', bool(enabled))
+        self.mini_hud.set_bars_visible(enabled)
 
     def _set_pedal_light_enabled(self, enabled):
         self.settings.setValue('pedalOverlapEnabled', enabled)
@@ -260,6 +318,153 @@ class TrailBrakingApp(QMainWindow):
                 pass   # logging failure must never affect ACC or live HUD
         display = self.pedal_overlap.display(sample.time)
         self.mini_hud.set_pedal_light(display.color, display.lit)
+
+    def _flush_line_memory(self):
+        if self.line_memory is not None and self.line_memory.dirty:
+            if not self.line_memory.flush():
+                self.line_memory_status.setText(
+                    'Line memory: could not save JSON; existing file preserved')
+
+    def open_track_manager(self):
+        dlg=TrackManagerDialog(self.track_store,self)
+        dlg.exec_()
+        self.refresh_track_after_dialog()
+
+    def refresh_track_after_dialog(self):
+        """Re-validate chosen track only after the explicit download UI."""
+        if self._active_track:
+            self._set_active_track(self._active_track,force=True)
+
+    def _set_active_track(self, track_id, *, force=False):
+        if track_id == self._active_track and not force: return
+        self._flush_line_memory()
+        self._active_track = track_id
+        self._corner_gate = None
+        self._event_corner = None
+        self.line_hud_coach.set_persistent_best({})
+        self.mini_hud.clear_line_result()
+        try:
+            found=self.track_store.load(track_id) if track_id is not None else None
+            if found:
+                catalog,ref=found
+                self._corner_gate=CornerNameGate(catalog,ref)
+                # The first live track may only be identified AFTER startup.
+                # Without this late initialization a new track has valid
+                # metadata and fastlane, but never receives graphics frames.
+                if self.mode == 'live' and self._corner_reader is None:
+                    self._corner_reader = GraphicsReader(acc_process_running)
+                self.corner_status.setText('Corner names: '+BY_ID[track_id].name+' loaded; waiting for live position alignment')
+            else:
+                name=BY_ID[track_id].name if track_id in BY_ID else 'unknown track'
+                if track_id not in BY_ID:
+                    reason='ACC track ID not recognized'
+                elif track_id not in self.track_store.settings()['selected']:
+                    reason='track not selected'
+                elif not self.track_store.has_metadata(track_id):
+                    reason='corner names not downloaded'
+                elif self.track_store.fastlane_path(track_id) is None:
+                    reason='ACC fastlane.ai missing (use Select AI file)'
+                else:
+                    reason='track files not ready'
+                self.corner_status.setText('Corner names: '+name+' — '+reason)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:
+            self.corner_status.setText(f'Corner names OFF: {exc}')
+        self._configure_line_memory()
+
+    def _refresh_identity(self):
+        if self.static_reader is None: return
+        ident=self.static_reader.read()
+        if ident is None:
+            # A transient missing frame should not erase verified identity.
+            # If the ACC process itself has stopped, reset car/track cache.
+            if not acc_process_running() and self._identity is not None:
+                self._identity=None
+                self.line_car_profile.setReadOnly(False)
+                self.line_car_profile.setText('')
+                self._set_active_track(None)
+            return
+        raw=normalize_track(ident.track)
+        enabled=self.track_store.settings()['selected']
+        # Nürburgring GP and N24 might use the same static track ID in
+        # some game builds; never blindly label the opposite layout.
+        if raw == 'nurburgring' and 'nurburgring_24h' in enabled and 'nurburgring' not in enabled:
+            raw='nurburgring_24h'
+        if ident != self._identity or raw != self._active_track:
+            self._identity=ident
+            if raw != self._active_track:
+                self._set_active_track(raw)
+            else:
+                self._configure_line_memory()
+        self.line_car_profile.setReadOnly(True)
+        if self.line_car_profile.text()!=ident.car:
+            self.line_car_profile.setText(ident.car)
+
+    def _configure_line_memory(self):
+        """Persist only for a known ACC car and a validated track geometry."""
+        self._flush_line_memory()
+        car=(self._identity.car.replace('_', ' ') if self._identity is not None
+             else self.line_car_profile.text().strip())
+        if self._identity is None:
+            self.settings.setValue('lineCoachCarProfile',car)
+        self.line_memory=None
+        self.line_hud_coach.set_persistent_best({})
+        self.mini_hud.clear_line_result()
+        if self.mode != 'live' or self._corner_gate is None or not car:
+            self.line_memory_status.setText('Line memory: session only (waiting for validated track/car)')
+            return
+        try:
+            fingerprint=hashlib.sha256(self._corner_gate.reference.xyz.tobytes()).hexdigest()
+            store=LineCoachMemory(Path(DATA_DIR)/'line_coach_memory.json',
+                    track=BY_ID[self._active_track].name,car=car,geometry_sha256=fingerprint)
+            if store.blocked:
+                self.line_memory_status.setText('Line memory: invalid JSON, preserving previous file')
+                return
+            self.line_memory=store
+            self.line_hud_coach.set_persistent_best(store.best)
+            self.line_memory_status.setText(
+                f'Line memory: {len(store.best)} corners loaded for {car} / {BY_ID[self._active_track].name}')
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.line_memory_status.setText(f'Line memory unavailable: {exc}')
+
+    def _set_line_coach_enabled(self, enabled):
+        self.settings.setValue('lineCoachEnabled', bool(enabled))
+        self._flush_line_memory()
+        self._configure_line_memory()
+
+    def _update_line_coach(self, physics, graphics):
+        """Optional read-only path AFTER the established HUD timing path."""
+        if not self.check_line_coach.isChecked() or self._corner_gate is None:
+            self.mini_hud.clear_line_result()
+            return
+        if graphics is not None and physics is not None:
+            try:
+                gate = self._corner_gate
+                now = time.monotonic()
+                # Existing trusted alignment gate; missing/stale positions
+                # yield no grade, not a failure or fabricated location.
+                if (gate._last_time is not None and now-gate._last_time < .22
+                        and gate.samples):
+                    fraction = gate.samples[-1][2]
+                    offset = gate.reference.deviation(*graphics.xyz)
+                    if offset is not None and offset.distance_m <= 14 and offset.vertical_m <= 6:
+                        signed = offset.distance_m * (-1 if offset.side == 'RIGHT' else 1)
+                        turn = gate.candidate(now)
+                        result = self.line_hud_coach.observe(
+                            turn, fraction, signed, physics.speed_kph, physics.time,
+                            session=graphics.session, completed_laps=graphics.completed_laps)
+                        if self.line_memory is not None and self.line_hud_coach.completed_turn is not None:
+                            number, passage = self.line_hud_coach.completed_turn
+                            self.line_memory.record(number, passage, self.line_hud_coach.best[number])
+                            self.line_hud_coach.retain_current_best()
+                        if result is not None:
+                            self.mini_hud.set_line_result(result.text, result.color)
+            except (OSError, ValueError, TypeError, OverflowError, FloatingPointError):
+                # Experimental module must never interrupt ACC or old HUD.
+                self.line_hud_coach.reset()
+                self.mini_hud.clear_line_result()
+                return
+        if physics is not None and self.line_hud_coach.display(physics.time) is None:
+            self.mini_hud.clear_line_result()
 
     def _set_line_recorder_enabled(self, enabled):
         self.settings.setValue('lineRecorderEnabled', bool(enabled))
@@ -356,8 +561,7 @@ class TrailBrakingApp(QMainWindow):
             if early.score == 5:
                 # Short-lived, partial-exit evidence is not a final proof.
                 from hud_presentation import HUDMessage
-                early_text = HUDMessage(early_text.grade, 'Good exit so far',
-                                        early_text.number_color, early_text.text_color)
+                early_text = replace(early_text, text='Good exit so far')
             self._apply_hud_command(self._hud_flow.revise(self._with_event_corner(early_text), sample.time))
         except (ValueError, TypeError, OverflowError, FloatingPointError):
             pass
@@ -379,10 +583,13 @@ class TrailBrakingApp(QMainWindow):
                     self.pedal_blip_filter.reset()
                     self.pedal_overlap.reset()
                     self.mini_hud.set_pedal_light(None, False)
+                    self.line_hud_coach.reset()
+                    self.mini_hud.clear_line_result()
                 if self._offline_since is not None and time.monotonic() - self._offline_since > 0.75:
                     self.pedal_blip_filter.reset()
                     self.pedal_overlap.reset()
                     self.mini_hud.set_pedal_light(None, False)
+                    self.mini_hud.clear_line_result()
                 self.status.setText(self.acc.connect_error or "Waiting for ACC physics frame…")
             # A lost telemetry feed must not leave old feedback on screen.
             self._apply_hud_command(self._hud_flow.tick(time.monotonic()))
@@ -435,6 +642,7 @@ class TrailBrakingApp(QMainWindow):
             sample.time, braking_active=(self.tracker.state == 'braking')))
         # Optional CSV work runs AFTER the established fast HUD response.
         self._record_line_sample(sample, graphics)
+        self._update_line_coach(sample, graphics)
         # Live plots are throttled independently of telemetry capture.
         now = time.monotonic()
         if now - self._last_draw >= 0.12:
@@ -472,10 +680,15 @@ class TrailBrakingApp(QMainWindow):
                   f"Coast: {e.get('coasting_after_release_s', 0):.2f}s\n"
                   f"{coaching.explanation}")
         self.detail.setText(detail)
+        idx = e.get('index_1to5')
+        idx_text = f'{idx:.2f}/5' if isinstance(idx, (float, int)) else 'not available'
+        weight = e.get('index_weight_covered_pct')
+        coverage = f'{weight}% of design weights observed' if isinstance(weight, int) else 'unknown coverage'
         self.coaching_status.setText(
-            f"ADVANCED 0.2.4.1 | Evidence: {coaching.confidence} | "
-            f"{'Exit progress observed' if e.get('exit_verified') else 'Exit not yet verified'}\n"
-            "A coaching estimate, not proof of the fastest line.")
+            f"NEW CORNER INDEX: {idx_text} | {coverage} | Evidence: {coaching.confidence}\n"
+            f"{'Exit progress observed' if e.get('exit_verified') else 'Exit not yet verified'}; "
+            "repeatability unmeasured / excluded.\n"
+            "Technique heuristic, not proof of the fastest line.")
         color = ("#b8c2cc" if coaching.score is None else
                  "#37d58e" if coaching.score >= 5 else
                  "#f1c40f" if coaching.score >= 3 else "#e76e62")
@@ -534,7 +747,10 @@ class TrailBrakingApp(QMainWindow):
             overlap_log = os.path.join(target, "pedal_overlap_history.jsonl")
             if os.path.exists(overlap_log):
                 os.replace(overlap_log, os.path.join(target, f"pedal_overlap_history_{stamp}.jsonl"))
+            self._flush_line_memory()
             self.line_recorder.archive_and_restart()
+            self.line_hud_coach.reset()
+            self.mini_hud.clear_line_result()
             self.line_recorder_status.setText('Line Recorder: new stint; waiting for on-track coordinates')
             self.tracker.reset()
             self.pedal_blip_filter.reset()
@@ -551,7 +767,7 @@ class TrailBrakingApp(QMainWindow):
             self.rating.setText("– / 5")
             self.diagnosis.setText("NEW STINT")
             self.detail.setText("Previous event log archived safely in data/.")
-            self.coaching_status.setText("ADVANCED 0.2.4.1: waiting for completed event")
+            self.coaching_status.setText("CORNER INDEX 0.3.6.3f: waiting for completed event")
             self.legacy_status.setText("Legacy 0.2.2: no event yet")
             self.path_trace.setData([], [])
             self.yaw_trace.setData([], [])
@@ -562,6 +778,8 @@ class TrailBrakingApp(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.line_memory_timer.stop()
+        self._flush_line_memory()
         self.line_recorder.close()
         self.pedal_blip_filter.reset()
         self.pedal_overlap.reset()
@@ -582,7 +800,7 @@ class TrailBrakingApp(QMainWindow):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Advanced Trail Braking v0.3.5.2")
+    parser = argparse.ArgumentParser(description="Advanced Trail Braking v0.3.6.1")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="Synthetic UI demo; never opens ACC memory")
     mode.add_argument("--live", action="store_true", help="Experimental read-only ACC integration")

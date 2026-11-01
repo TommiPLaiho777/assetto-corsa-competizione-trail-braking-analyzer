@@ -36,13 +36,13 @@ class Turn:
 
 class CornerCatalog:
     def __init__(self, turns: list[Turn]):
-        if len(turns) < 10:
+        if len(turns) < 5:
             raise ValueError('Too few corner intervals')
         self.turns = tuple(sorted(turns, key=lambda t: t.start))
 
     @classmethod
-    def from_data(cls, meta: dict, layout: dict) -> 'CornerCatalog':
-        if meta.get('slug') != 'nordschleife' or not isinstance(meta.get('corners'), list):
+    def from_data(cls, meta: dict, layout: dict, expected_slug: str = "nordschleife") -> 'CornerCatalog':
+        if meta.get('slug') != expected_slug or not isinstance(meta.get('corners'), list):
             raise ValueError('Wrong or unsupported metadata layout')
         corners = {}
         for c in meta['corners']:
@@ -55,8 +55,22 @@ class CornerCatalog:
             group = str(c.get('group') or '').strip()
             if len(name) > 70 or len(group) > 70:
                 raise ValueError('Unexpected corner name length')
-            corners[number] = (name, group)
-        if len(corners) < 40:
+            # RaceIQ groups some physical turns into one curated corner,
+            # e.g. Indianapolis T3-4 and COTA T16-17-18. Their meta record
+            # declares the extra turn numbers in the `covers` field.
+            covers = c.get('covers', [])
+            if (not isinstance(covers, list)
+                    or any(type(n) is not int or n <= number or n > 150 for n in covers)
+                    or covers != sorted(set(covers))):
+                raise ValueError('Invalid covered-turn numbers')
+            corners[number] = (name, group, tuple(covers))
+        claimed = set()
+        for number, (_, _, covers) in corners.items():
+            ids = (number, *covers)
+            if any(n in claimed for n in ids):
+                raise ValueError('Overlapping covered-turn metadata')
+            claimed.update(ids)
+        if len(corners) < 5:
             raise ValueError('Incomplete corner name file')
         if not isinstance(layout.get('segments'), list):
             raise ValueError('Missing segment boundaries')
@@ -64,19 +78,25 @@ class CornerCatalog:
         seen = set()
         for segment in layout['segments']:
             key = segment.get('key')
-            if not isinstance(key, str) or not key.startswith('t') or not key[1:].isdigit():
-                continue
-            num = int(key[1:])
+            if not isinstance(key, str) or not key.startswith('t'):
+                continue  # Straight or other non-turn segment.
+            parts = key[1:].split('-')
+            if not parts or any(not x.isdecimal() or not x.isascii() for x in parts):
+                raise ValueError('Unsupported turn segment key')
+            ids = [int(x) for x in parts]
+            num = ids[0]
             if num in seen or num not in corners:
                 raise ValueError('Unknown or duplicate turn segment')
+            name, group, covers = corners[num]
+            if ids != [num, *covers]:
+                raise ValueError('Turn group does not match curated coverage')
             seen.add(num)
             a, b = float(segment['startFrac']), float(segment['endFrac'])
             if not all(map(math.isfinite, (a, b))) or not 0 <= a < b <= 1:
                 raise ValueError('Invalid corner fraction interval')
-            name, group = corners[num]
-            # An unnamed turn has a usable group, but otherwise use a clear
-            # turn number without inventing a geographic name.
-            display = name or group or f'Turn {num}'
+            # Do not invent a geographic name for an unnamed turn or group.
+            label = f'Turn {num}–{covers[-1]}' if covers else f'Turn {num}'
+            display = name or group or label
             turns.append(Turn(num, display, a, b, name))
         if len(turns) != len(corners):
             raise ValueError('Incomplete segment coverage')
@@ -86,12 +106,12 @@ class CornerCatalog:
         return cls(turns)
 
     @classmethod
-    def load(cls, folder: Path = META_DIR) -> Optional['CornerCatalog']:
+    def load(cls, folder: Path = META_DIR, *, expected_slug: str = 'nordschleife') -> Optional['CornerCatalog']:
         a, b = folder / META_FILE, folder / SEGMENT_FILE
         if not a.is_file() or not b.is_file():
             return None
         return cls.from_data(json.loads(a.read_text('utf-8')),
-                             json.loads(b.read_text('utf-8')))
+                             json.loads(b.read_text('utf-8')), expected_slug)
 
     def at_fraction(self, fraction: float) -> Optional[Turn]:
         if not math.isfinite(fraction) or not 0 <= fraction <= 1.0:

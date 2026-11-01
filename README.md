@@ -1,3 +1,5 @@
+**NEW 0.3.6:** Live Mini HUD Line Coach with short green / orange / red relative-to-your-own-line messages. See `README_LINE_HUD_V036_FI.md`. Safe offline preview: `run_line_hud_preview.bat`.
+
 # 0.3.2 – PEDAL OVERLAP LIGHT (new)
 
 See `RELEASE_NOTES_V032.md`. Pure new monitor and alpha-transparent red/green dot appear next to the existing HUD. The original `pedals.py` must never be used to read ACC, because its `mmap` call could create a mapping with the game name.

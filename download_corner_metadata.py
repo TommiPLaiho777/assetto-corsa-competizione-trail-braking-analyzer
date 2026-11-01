@@ -12,18 +12,31 @@ import sys
 import urllib.request
 
 from corner_names import CornerCatalog, META_DIR, META_FILE, SEGMENT_FILE, CONFIG_FILE
+from track_metadata_store import TrackMetadataStore, DEFAULT_SOURCE_BASE_URL
 
-BASE = 'https://raw.githubusercontent.com/SpeedHQ/RaceIQ/main/'
+# Legacy single-track CLI uses the same persisted source as the GUI.
+BASE = DEFAULT_SOURCE_BASE_URL
+# Backwards-compatible default mapping for existing scripts/tests.
+# Actual downloads call metadata_sources() and use the configured URL.
 SOURCES = {
     META_FILE: BASE + 'shared/data/tracks/meta/nordschleife.json',
     SEGMENT_FILE: BASE + 'shared/data/tracks/acc/nordschleife-segments.json',
 }
 
 
+def metadata_sources(dest):
+    base = TrackMetadataStore(dest).source_base_url()
+    return {
+        META_FILE: base + 'shared/data/tracks/meta/nordschleife.json',
+        SEGMENT_FILE: base + 'shared/data/tracks/acc/nordschleife-segments.json',
+    }
+
+
 def download_metadata(dest=META_DIR):
     dest.mkdir(parents=True, exist_ok=True)
+    sources = metadata_sources(dest)
     files = {}
-    for name, url in SOURCES.items():
+    for name, url in sources.items():
         print('Downloading', name, 'from RaceIQ...')
         req = urllib.request.Request(url, headers={'User-Agent':'AdvancedTrailBraking-CornerNames/0.3.1'})
         with urllib.request.urlopen(req, timeout=20) as response:
@@ -40,7 +53,7 @@ def download_metadata(dest=META_DIR):
     (dest/'SOURCE.txt').write_text(
         'Downloaded from https://github.com/SpeedHQ/RaceIQ\n'
         'RaceIQ repository license: GNU GPL-3.0; third-party data is separate.\n'
-        + '\n'.join(f'{k}: {v}' for k,v in SOURCES.items())+'\n',encoding='utf-8')
+        + '\n'.join(f'{k}: {v}' for k,v in sources.items())+'\n',encoding='utf-8')
     print(f'OK: {len(catalog.turns)} track turns recognized, data stored locally in {dest}')
 
 
