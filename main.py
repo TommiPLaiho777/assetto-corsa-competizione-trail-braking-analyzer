@@ -37,6 +37,7 @@ from overlap_session_stats import OverlapSessionStats
 from line_recorder import LineRecorder
 from line_hud_coach import LineHUDCoach
 from line_coach_memory import LineCoachMemory
+from line_history_paths import initialize_history_storage
 from track_metadata_store import TrackMetadataStore
 from track_registry import BY_ID, normalize_track
 from track_manager_dialog import TrackManagerDialog
@@ -52,7 +53,7 @@ class TrailBrakingApp(QMainWindow):
     def __init__(self, mode: str = "demo"):
         super().__init__()
         self.mode = mode
-        self.setWindowTitle(f"Advanced Trail Braking 0.3.6.3f | {mode.upper()} rotation coach")
+        self.setWindowTitle(f"Advanced Trail Braking 0.3.6.3h | {mode.upper()} rotation coach")
         # Safety hotfix: do not force an overlay above the DirectX game.
         # Use normal desktop/windowed layout during initial validation.
         self.resize(550, 720)
@@ -71,6 +72,7 @@ class TrailBrakingApp(QMainWindow):
         self.line_recorder = LineRecorder(DATA_DIR)
         self.line_hud_coach = LineHUDCoach()
         self.line_memory = None
+        self._last_lap_observation = None
         self.track_store = TrackMetadataStore()
         self.static_reader = ACCStaticReader(acc_process_running) if mode == 'live' else None
         self._active_track = None
@@ -169,7 +171,28 @@ class TrailBrakingApp(QMainWindow):
         layout.addWidget(self.line_car_profile)
         self.line_memory_status = QLabel('Line memory: waiting for ACC car and track')
         self.line_memory_status.setStyleSheet('color: #a8c6d4; padding: 2px;')
+        self.line_memory_status.setWordWrap(True)
         layout.addWidget(self.line_memory_status)
+
+        # Initialize permanent disk storage unconditionally at LIVE startup.
+        # ACC track/car alignment is needed only to add driving observations.
+        self._history_storage_path = None
+        self._history_storage_error = None
+        if self.mode == 'live':
+            try:
+                self._history_storage_path = initialize_history_storage(
+                    Path(DATA_DIR) / 'line_coach_memory.json')
+            except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+                self._history_storage_error = f'{type(exc).__name__}: {exc}'
+        self.history_storage_status = QLabel()
+        self.history_storage_status.setWordWrap(True)
+        self.history_storage_status.setStyleSheet('color: #afd7c8; padding: 2px;')
+        layout.addWidget(self.history_storage_status)
+        self._show_history_storage_status()
+        self.btn_open_history = QPushButton('Open permanent history folder')
+        self.btn_open_history.clicked.connect(self._open_history_folder)
+        self.btn_open_history.setEnabled(self._history_storage_path is not None)
+        layout.addWidget(self.btn_open_history)
 
         self.status = QLabel("SAFE DEMO – synthetic data only" if mode == "demo"
                              else "LIVE EXPERIMENTAL – waiting for ACC physics data")
@@ -319,11 +342,43 @@ class TrailBrakingApp(QMainWindow):
         display = self.pedal_overlap.display(sample.time)
         self.mini_hud.set_pedal_light(display.color, display.lit)
 
+    def _show_history_storage_status(self):
+        if self.mode != 'live':
+            self.history_storage_status.setText('Permanent history: DEMO mode; no ACC history created')
+        elif self._history_storage_error:
+            self.history_storage_status.setText(
+                'Permanent history: SAVE UNAVAILABLE — ' + self._history_storage_error)
+        elif self._history_storage_path is not None:
+            self.history_storage_status.setText(
+                'Permanent history: READY — ' + str(self._history_storage_path.parent))
+        else:
+            self.history_storage_status.setText('Permanent history: NOT INITIALIZED')
+
+    def _open_history_folder(self):
+        if self._history_storage_path is None:
+            return
+        try:
+            if sys.platform == 'win32':
+                os.startfile(str(self._history_storage_path.parent))
+            else:
+                from PyQt5.QtGui import QDesktopServices
+                from PyQt5.QtCore import QUrl
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._history_storage_path.parent))):
+                    raise OSError('Could not open folder')
+        except OSError as exc:
+            self.history_storage_status.setText('Permanent history: folder open failed — ' + str(exc))
+
     def _flush_line_memory(self):
         if self.line_memory is not None and self.line_memory.dirty:
             if not self.line_memory.flush():
                 self.line_memory_status.setText(
-                    'Line memory: could not save JSON; existing file preserved')
+                    'Line memory: SAVE FAILED; existing JSON and ledger preserved')
+            else:
+                store = self.line_memory
+                self.line_memory_status.setText(
+                    f'Line memory: {len(store.best)} references, '
+                    f'{sum(n for n, _, _ in store.aggregates.values())} saved passes, '
+                    f'{store.lap_count} timed laps. SAVED: {store.path}')
 
     def open_track_manager(self):
         dlg=TrackManagerDialog(self.track_store,self)
@@ -339,6 +394,7 @@ class TrailBrakingApp(QMainWindow):
         if track_id == self._active_track and not force: return
         self._flush_line_memory()
         self._active_track = track_id
+        self._last_lap_observation = None
         self._corner_gate = None
         self._event_corner = None
         self.line_hud_coach.set_persistent_best({})
@@ -402,6 +458,7 @@ class TrailBrakingApp(QMainWindow):
     def _configure_line_memory(self):
         """Persist only for a known ACC car and a validated track geometry."""
         self._flush_line_memory()
+        self._last_lap_observation = None
         car=(self._identity.car.replace('_', ' ') if self._identity is not None
              else self.line_car_profile.text().strip())
         if self._identity is None:
@@ -409,20 +466,31 @@ class TrailBrakingApp(QMainWindow):
         self.line_memory=None
         self.line_hud_coach.set_persistent_best({})
         self.mini_hud.clear_line_result()
-        if self.mode != 'live' or self._corner_gate is None or not car:
-            self.line_memory_status.setText('Line memory: session only (waiting for validated track/car)')
+        if self.mode != 'live':
+            self.line_memory_status.setText('Line memory: DEMO (no driving history)')
+            return
+        if self._history_storage_path is None:
+            self.line_memory_status.setText('Line memory: SAVE UNAVAILABLE; see Permanent history status')
+            return
+        if self._corner_gate is None or not car:
+            missing = ('validated track metadata / fastlane.ai' if self._corner_gate is None
+                       else 'ACC car identity')
+            self.line_memory_status.setText(
+                f'Line memory: awaiting {missing}; no corner/lap data stored yet')
             return
         try:
             fingerprint=hashlib.sha256(self._corner_gate.reference.xyz.tobytes()).hexdigest()
-            store=LineCoachMemory(Path(DATA_DIR)/'line_coach_memory.json',
+            memory_path=self._history_storage_path
+            store=LineCoachMemory(memory_path,
                     track=BY_ID[self._active_track].name,car=car,geometry_sha256=fingerprint)
             if store.blocked:
-                self.line_memory_status.setText('Line memory: invalid JSON, preserving previous file')
+                self.line_memory_status.setText('Line memory: SAVE BLOCKED — invalid profile/history; original preserved')
                 return
             self.line_memory=store
+            self.line_memory_status.setToolTip(f'Permanent user data: {memory_path}\nPass ledger: {store.ledger_path}\nNot deleted during app updates.')
             self.line_hud_coach.set_persistent_best(store.best)
             self.line_memory_status.setText(
-                f'Line memory: {len(store.best)} corners loaded for {car} / {BY_ID[self._active_track].name}')
+                f'Line memory: {len(store.best)} references, {sum(n for n,_,_ in store.aggregates.values())} saved passes, {store.lap_count} timed laps. Permanent: {memory_path.parent}')
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.line_memory_status.setText(f'Line memory unavailable: {exc}')
 
@@ -438,6 +506,15 @@ class TrailBrakingApp(QMainWindow):
             return
         if graphics is not None and physics is not None:
             try:
+                if self.line_memory is not None and graphics.completed_laps is not None:
+                    observed = (graphics.session, graphics.completed_laps)
+                    prev = self._last_lap_observation
+                    if (prev is not None and prev[0] == observed[0] and
+                            observed[1] == prev[1] + 1 and graphics.last_lap_ms is not None):
+                        self.line_memory.record_lap(
+                            session_id=f'{self.line_recorder.session_id}-{graphics.session}',
+                            completed_lap=observed[1], last_ms=graphics.last_lap_ms)
+                    self._last_lap_observation = observed
                 gate = self._corner_gate
                 now = time.monotonic()
                 # Existing trusted alignment gate; missing/stale positions
@@ -454,12 +531,17 @@ class TrailBrakingApp(QMainWindow):
                             session=graphics.session, completed_laps=graphics.completed_laps)
                         if self.line_memory is not None and self.line_hud_coach.completed_turn is not None:
                             number, passage = self.line_hud_coach.completed_turn
-                            self.line_memory.record(number, passage, self.line_hud_coach.best[number])
+                            self.line_memory.record(number, passage, self.line_hud_coach.best[number],
+                                session_id=self.line_recorder.session_id,
+                                lap=(graphics.completed_laps + 1) if graphics.completed_laps is not None else None)
                             self.line_hud_coach.retain_current_best()
                         if result is not None:
                             self.mini_hud.set_line_result(result.text, result.color)
-            except (OSError, ValueError, TypeError, OverflowError, FloatingPointError):
-                # Experimental module must never interrupt ACC or old HUD.
+            except (OSError, ValueError, TypeError, OverflowError, FloatingPointError) as exc:
+                # Never interrupt ACC or existing Mini HUD, but show the failure
+                # in the detailed window instead of silently dropping history.
+                self.line_memory_status.setText(
+                    f'Line memory: coach observation failed — {type(exc).__name__}: {exc}')
                 self.line_hud_coach.reset()
                 self.mini_hud.clear_line_result()
                 return

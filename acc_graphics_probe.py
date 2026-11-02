@@ -39,6 +39,7 @@ class GraphicsSample:
     session: int
     status: int
     completed_laps: int | None = None
+    last_lap_ms: int | None = None
 
 
 def decode_graphics(buf: bytes) -> GraphicsSample | None:
@@ -60,7 +61,8 @@ def decode_graphics(buf: bytes) -> GraphicsSample | None:
         return None
     return GraphicsSample(g.packet,xyz,float(g.normalized_position),
                           g.active_cars,bool(g.ideal_line_on),g.session,g.status,
-                          int(g.completed_laps) if 0 <= g.completed_laps <= 100000 else None)
+                          int(g.completed_laps) if 0 <= g.completed_laps <= 100000 else None,
+                          int(g.last_ms) if 60_000 <= g.last_ms <= 3_600_000 else None)
 
 class GraphicsReader:
     MAP_NAME = r'Local\acpmf_graphics'
