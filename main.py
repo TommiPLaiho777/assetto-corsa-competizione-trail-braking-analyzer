@@ -1,4 +1,4 @@
-"""Advanced Trail Braking – live ACC coaching dashboard (Windows)."""
+"""Advanced Trail Braking \u2013 live ACC coaching dashboard (Windows)."""
 from __future__ import annotations
 
 import argparse
@@ -38,6 +38,7 @@ from line_recorder import LineRecorder
 from line_hud_coach import LineHUDCoach
 from line_coach_memory import LineCoachMemory
 from line_history_paths import initialize_history_storage
+from brake_repeatability_memory import (BrakeRepeatabilityMemory, create_empty_file, extract_brake_feature)
 from track_metadata_store import TrackMetadataStore
 from track_registry import BY_ID, normalize_track
 from track_manager_dialog import TrackManagerDialog
@@ -53,7 +54,7 @@ class TrailBrakingApp(QMainWindow):
     def __init__(self, mode: str = "demo"):
         super().__init__()
         self.mode = mode
-        self.setWindowTitle(f"Advanced Trail Braking 0.3.6.3h | {mode.upper()} rotation coach")
+        self.setWindowTitle(f"Advanced Trail Braking 0.3.6.3m | {mode.upper()} rotation coach")
         # Safety hotfix: do not force an overlay above the DirectX game.
         # Use normal desktop/windowed layout during initial validation.
         self.resize(550, 720)
@@ -66,12 +67,13 @@ class TrailBrakingApp(QMainWindow):
         self._early_exit_checked = False
         self.mini_hud = MiniHUD()  # independent top-level window, not a child
         self.mini_hud.visibilityChanged.connect(self._update_hud_button)
-        self.pedal_overlap = PedalOverlapMonitor()
+        self.pedal_overlap = PedalOverlapMonitor(relaxed=True)
         self.pedal_blip_filter = DownshiftBlipFilter()
         self.overlap_session = OverlapSessionStats()
         self.line_recorder = LineRecorder(DATA_DIR)
         self.line_hud_coach = LineHUDCoach()
         self.line_memory = None
+        self.brake_repeat_memory = None
         self._last_lap_observation = None
         self.track_store = TrackMetadataStore()
         self.static_reader = ACCStaticReader(acc_process_running) if mode == 'live' else None
@@ -88,7 +90,7 @@ class TrailBrakingApp(QMainWindow):
         self.btn_hud.setToolTip('Show, restore, or hide the independent transparent Mini HUD')
         self.btn_hud.clicked.connect(self.toggle_hud)
         window_controls.addWidget(self.btn_hud)
-        self.btn_minimize_details = QPushButton('− Minimize details')
+        self.btn_minimize_details = QPushButton('\u2212 Minimize details')
         self.btn_minimize_details.clicked.connect(self.showMinimized)
         window_controls.addWidget(self.btn_minimize_details)
         layout.addLayout(window_controls)
@@ -100,15 +102,15 @@ class TrailBrakingApp(QMainWindow):
         # A/B test usability without cluttering the HUD itself.
         self.check_corner_bars = QCheckBox('Show 5 corner index bars in Mini HUD (B / S&B / Y / E / R)')
         self.check_corner_bars.setToolTip(
-            'Five static indicators of measured corner performance; R stays empty until '
-            'a validated same-corner repeatability model exists. The only numeric HUD '
+            'Five static indicators; R appears after >=5 earlier comparable same-corner '
+            'braking samples. R measures consistency, NOT the fastest pace. The numeric HUD '
             'readout is the overall index. No background or animation.')
         self.check_corner_bars.setChecked(self.settings.value('showCornerBars', True, type=bool))
         self.mini_hud.set_bars_visible(self.check_corner_bars.isChecked())
         self.check_corner_bars.toggled.connect(self._set_corner_bars_visible)
         layout.addWidget(self.check_corner_bars)
         self.check_pedal_overlap = QCheckBox('Pedal overlap light (experimental)')
-        self.check_pedal_overlap.setToolTip('Red: significant gas+brake overlap. Short overlaps only counted as micro. Verified downshift blips filtered. Grades unchanged.')
+        self.check_pedal_overlap.setToolTip('Relaxed warnings: both pedals >=20% for 0.50s, or gas >=8% and brake >=5% for 0.75s. Short overlaps only counted as micro; verified downshift blips filtered. Grades unchanged.')
         self.check_pedal_overlap.setChecked(self.settings.value('pedalOverlapEnabled', True, type=bool))
         self.check_pedal_overlap.toggled.connect(self._set_pedal_light_enabled)
         layout.addWidget(self.check_pedal_overlap)
@@ -117,7 +119,7 @@ class TrailBrakingApp(QMainWindow):
         self.overlap_session_label = QLabel(self.overlap_session.summary().label())
         self.overlap_session_label.setWordWrap(True)
         self.overlap_session_label.setToolTip(
-            'Significant overlap: strong >=0.24s, medium >=0.36s, or light >=0.60s. '
+            'Relaxed overlap warning: both pedals >=20% for 0.50s, or gas >=8% and brake >=5% for 0.75s. '
             'Short overlap (micro) is tracked separately without a red flash. '
             'Confirmed downshift auto-blips are filtered. Percent is per completed '
             'brake-to-throttle transition, not percent of driving time. '
@@ -189,23 +191,40 @@ class TrailBrakingApp(QMainWindow):
         self.history_storage_status.setStyleSheet('color: #afd7c8; padding: 2px;')
         layout.addWidget(self.history_storage_status)
         self._show_history_storage_status()
+        # Separate R research history is created at LIVE startup, just like
+        # the line history. Profiles are enabled only after validated identity.
+        self._brake_history_path = None
+        self._brake_history_error = None
+        if self.mode == 'live' and self._history_storage_path is not None:
+            try:
+                self._brake_history_path = create_empty_file(
+                    self._history_storage_path.with_name('brake_repeatability.json'))
+            except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+                self._brake_history_error = f'{type(exc).__name__}: {exc}'
+        self.brake_repeat_status = QLabel(
+            'R memory: WAITING \u2014 validated ACC car / track needed'
+            if self._brake_history_path is not None else
+            'R memory: UNAVAILABLE \u2014 ' + (self._brake_history_error or 'permanent storage unavailable'))
+        self.brake_repeat_status.setWordWrap(True)
+        self.brake_repeat_status.setStyleSheet('color: #afd7c8; padding: 2px;')
+        layout.addWidget(self.brake_repeat_status)
         self.btn_open_history = QPushButton('Open permanent history folder')
         self.btn_open_history.clicked.connect(self._open_history_folder)
         self.btn_open_history.setEnabled(self._history_storage_path is not None)
         layout.addWidget(self.btn_open_history)
 
-        self.status = QLabel("SAFE DEMO – synthetic data only" if mode == "demo"
-                             else "LIVE EXPERIMENTAL – waiting for ACC physics data")
+        self.status = QLabel("SAFE DEMO \u2013 synthetic data only" if mode == "demo"
+                             else "LIVE EXPERIMENTAL \u2013 waiting for ACC physics data")
         self.status.setStyleSheet("color: #dee6ee; background: #263746; padding: 7px;")
         layout.addWidget(self.status)
         self.corner_status = QLabel('Corner names: not configured (optional)')
         self.corner_status.setWordWrap(True)
         self.corner_status.setStyleSheet('color: #b0ccdf; padding: 3px;')
         layout.addWidget(self.corner_status)
-        self.btn_tracks = QPushButton('Select ACC tracks / download corner names…')
+        self.btn_tracks = QPushButton('Select ACC tracks / download corner names\u2026')
         self.btn_tracks.clicked.connect(self.open_track_manager)
         layout.addWidget(self.btn_tracks)
-        self.rating = QLabel("– / 5")
+        self.rating = QLabel("\u2013 / 5")
         self.rating.setAlignment(Qt.AlignCenter)
         self.rating.setStyleSheet("font-size: 36px; font-weight: 700; color: #f1c40f;")
         layout.addWidget(self.rating)
@@ -261,6 +280,10 @@ class TrailBrakingApp(QMainWindow):
         self._corner_reader = None
         self._corner_gate = None
         self._event_corner = None
+        self._braking_corner = None
+        self._r_brake_started = None
+        self._event_r_position = None
+        self._r_positional = False
         self._last_corner_status_at = 0.
         # No network calls on launch or while driving. The previously working
         # N24 metadata is a safe legacy fallback until ACC static track identity
@@ -270,7 +293,7 @@ class TrailBrakingApp(QMainWindow):
             if selected == ['nurburgring_24h']:
                 self._set_active_track('nurburgring_24h')
             if (self._corner_reader is None and
-                    (self._corner_gate is not None or self.check_line_recorder.isChecked()
+                    (self._brake_history_path is not None or self._corner_gate is not None or self.check_line_recorder.isChecked()
                      or self.check_line_coach.isChecked())):
                 self._corner_reader = GraphicsReader(acc_process_running)
         else:
@@ -312,7 +335,7 @@ class TrailBrakingApp(QMainWindow):
         if not self.check_pedal_overlap.isChecked():
             return
         # SAME validated physics packet; no second ACC handle or memory writer.
-        # Only the overlap LED is delayed ~0.3s for retroactive downshift matching.
+        # Only the overlap LED is delayed up to ~0.76s for retroactive downshift matching.
         # The existing score/corner-name HUD still updates immediately.
         matured = self.pedal_blip_filter.push(sample.throttle, sample.brake, sample.time,
                                               getattr(sample, 'gear', None))
@@ -332,7 +355,7 @@ class TrailBrakingApp(QMainWindow):
                          'success': event.success, 'duration_sec': event.duration_sec,
                          'peak_gas_percent': event.peak_gas_percent,
                          'peak_brake_percent': event.peak_brake_percent,
-                         'monitor': 'pedal_overlap_v035_severity', 'mode': self.mode,
+                         'monitor': 'pedal_overlap_v0363m_relaxed', 'mode': self.mode,
                          'severity': event.severity, 'micro_overlap': event.micro_overlap,
                          'gear_filter': getattr(sample, 'gear', None) is not None}
                 with open(os.path.join(destination, 'pedal_overlap_history.jsonl'), 'a', encoding='utf-8') as f:
@@ -347,10 +370,10 @@ class TrailBrakingApp(QMainWindow):
             self.history_storage_status.setText('Permanent history: DEMO mode; no ACC history created')
         elif self._history_storage_error:
             self.history_storage_status.setText(
-                'Permanent history: SAVE UNAVAILABLE — ' + self._history_storage_error)
+                'Permanent history: SAVE UNAVAILABLE \u2014 ' + self._history_storage_error)
         elif self._history_storage_path is not None:
             self.history_storage_status.setText(
-                'Permanent history: READY — ' + str(self._history_storage_path.parent))
+                'Permanent history: READY \u2014 ' + str(self._history_storage_path.parent))
         else:
             self.history_storage_status.setText('Permanent history: NOT INITIALIZED')
 
@@ -366,9 +389,20 @@ class TrailBrakingApp(QMainWindow):
                 if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._history_storage_path.parent))):
                     raise OSError('Could not open folder')
         except OSError as exc:
-            self.history_storage_status.setText('Permanent history: folder open failed — ' + str(exc))
+            self.history_storage_status.setText('Permanent history: folder open failed \u2014 ' + str(exc))
 
     def _flush_line_memory(self):
+        if self.brake_repeat_memory is not None and self.brake_repeat_memory.dirty:
+            if not self.brake_repeat_memory.flush():
+                self.brake_repeat_status.setText(
+                    'R memory: SAVE FAILED/BLOCKED; original JSON and journal preserved')
+            else:
+                store = self.brake_repeat_memory
+                if not self.brake_repeat_status.text().startswith('R: ACTIVE'):
+                    self.brake_repeat_status.setText(
+                        f'R memory: SAVED \u2014 {sum(store.counts.values())} brake curves, '
+                        f'{len(store.counts)} corner/location groups (R requires '
+                        f'{store.required_prior_events} comparable prior; confidence improves with 5)')
         if self.line_memory is not None and self.line_memory.dirty:
             if not self.line_memory.flush():
                 self.line_memory_status.setText(
@@ -422,7 +456,7 @@ class TrailBrakingApp(QMainWindow):
                     reason='ACC fastlane.ai missing (use Select AI file)'
                 else:
                     reason='track files not ready'
-                self.corner_status.setText('Corner names: '+name+' — '+reason)
+                self.corner_status.setText('Corner names: '+name+' \u2014 '+reason)
         except (OSError,ValueError,TypeError,UnicodeError) as exc:
             self.corner_status.setText(f'Corner names OFF: {exc}')
         self._configure_line_memory()
@@ -441,7 +475,7 @@ class TrailBrakingApp(QMainWindow):
             return
         raw=normalize_track(ident.track)
         enabled=self.track_store.settings()['selected']
-        # Nürburgring GP and N24 might use the same static track ID in
+        # N\xfcrburgring GP and N24 might use the same static track ID in
         # some game builds; never blindly label the opposite layout.
         if raw == 'nurburgring' and 'nurburgring_24h' in enabled and 'nurburgring' not in enabled:
             raw='nurburgring_24h'
@@ -464,6 +498,11 @@ class TrailBrakingApp(QMainWindow):
         if self._identity is None:
             self.settings.setValue('lineCoachCarProfile',car)
         self.line_memory=None
+        self.brake_repeat_memory=None
+        self.brake_repeat_status.setText(
+            'R memory: WAITING \u2014 validated ACC car / track needed'
+            if self._brake_history_path is not None else
+            'R memory: UNAVAILABLE \u2014 ' + (self._brake_history_error or 'permanent storage unavailable'))
         self.line_hud_coach.set_persistent_best({})
         self.mini_hud.clear_line_result()
         if self.mode != 'live':
@@ -472,6 +511,7 @@ class TrailBrakingApp(QMainWindow):
         if self._history_storage_path is None:
             self.line_memory_status.setText('Line memory: SAVE UNAVAILABLE; see Permanent history status')
             return
+        self._configure_repeat_memory(car)
         if self._corner_gate is None or not car:
             missing = ('validated track metadata / fastlane.ai' if self._corner_gate is None
                        else 'ACC car identity')
@@ -484,7 +524,7 @@ class TrailBrakingApp(QMainWindow):
             store=LineCoachMemory(memory_path,
                     track=BY_ID[self._active_track].name,car=car,geometry_sha256=fingerprint)
             if store.blocked:
-                self.line_memory_status.setText('Line memory: SAVE BLOCKED — invalid profile/history; original preserved')
+                self.line_memory_status.setText('Line memory: SAVE BLOCKED \u2014 invalid profile/history; original preserved')
                 return
             self.line_memory=store
             self.line_memory_status.setToolTip(f'Permanent user data: {memory_path}\nPass ledger: {store.ledger_path}\nNot deleted during app updates.')
@@ -493,6 +533,70 @@ class TrailBrakingApp(QMainWindow):
                 f'Line memory: {len(store.best)} references, {sum(n for n,_,_ in store.aggregates.values())} saved passes, {store.lap_count} timed laps. Permanent: {memory_path.parent}')
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.line_memory_status.setText(f'Line memory unavailable: {exc}')
+
+    def _configure_repeat_memory(self, car):
+        """R works with native lap position when optional AI files are absent."""
+        self._braking_corner = None
+        self._r_brake_started = None
+        self._event_r_position = None
+        if self._brake_history_path is None or self._identity is None or not car:
+            return
+        self._r_positional = self._corner_gate is None
+        if self._r_positional:
+            # Include raw layout identity; never share fallback with AI geometry.
+            fingerprint = hashlib.sha256(
+                ('acc-lap-position-v1:' + self._identity.track).encode()).hexdigest()
+            track = self._identity.track
+        else:
+            fingerprint = hashlib.sha256(self._corner_gate.reference.xyz.tobytes()).hexdigest()
+            track = BY_ID[self._active_track].name
+        try:
+            store = BrakeRepeatabilityMemory(self._brake_history_path,
+                track=track, car=car, geometry_sha256=fingerprint, required_prior_events=1)
+            if store.blocked:
+                self.brake_repeat_status.setText('R memory: SAVE BLOCKED; original preserved')
+                return
+            self.brake_repeat_memory = store
+            if self._corner_reader is None:
+                self._corner_reader = GraphicsReader(acc_process_running)
+            location = 'ACC brake-start position' if self._r_positional else 'named corner'
+            self.brake_repeat_status.setText(
+                f'R: READY \u2014 {sum(store.counts.values())} stored brakes; {location}. '
+                'First pass learns; next comparable pass scores (limited confidence until 5 priors).')
+            self.brake_repeat_status.setToolTip(
+                f'Permanent R data: {store.path}\nEvent journal: {store.ledger_path}')
+        except (OSError, ValueError, TypeError) as exc:
+            self.brake_repeat_status.setText(f'R memory unavailable: {exc}')
+
+    def _repeat_feature(self, completed):
+        feature = extract_brake_feature(*completed)
+        if feature is not None and self._r_positional:
+            position = self._event_r_position
+            if position is None:
+                return None
+            feature['entry_position'] = position
+        return feature
+
+    def _repeat_number(self):
+        if self._r_positional:
+            return 1 if self._event_r_position is not None else None
+        return self._event_corner.number if self._event_corner is not None else None
+
+    def _capture_brake_location(self, graphics):
+        """Run after saving the previous event, including back-to-back braking."""
+        if self.tracker.state != 'braking' or not self.tracker.samples:
+            return
+        started = self.tracker.samples[0].time
+        if started != self._r_brake_started:
+            self._r_brake_started = started
+            self._braking_corner = None
+            self._event_r_position = (
+                float(graphics.normalized_position) if graphics is not None
+                and 0 <= graphics.normalized_position <= 1 else None)
+        corner = (self._corner_gate.candidate(time.monotonic())
+                  if self._corner_gate is not None else None)
+        if corner is not None:
+            self._braking_corner = corner
 
     def _set_line_coach_enabled(self, enabled):
         self.settings.setValue('lineCoachEnabled', bool(enabled))
@@ -541,7 +645,7 @@ class TrailBrakingApp(QMainWindow):
                 # Never interrupt ACC or existing Mini HUD, but show the failure
                 # in the detailed window instead of silently dropping history.
                 self.line_memory_status.setText(
-                    f'Line memory: coach observation failed — {type(exc).__name__}: {exc}')
+                    f'Line memory: coach observation failed \u2014 {type(exc).__name__}: {exc}')
                 self.line_hud_coach.reset()
                 self.mini_hud.clear_line_result()
                 return
@@ -637,8 +741,8 @@ class TrailBrakingApp(QMainWindow):
             return
         self._early_exit_checked = True
         try:
-            early = assess(tuple(self.tracker.samples), self.tracker.release_index,
-                           phase='final')
+            early = self._assess_with_r((tuple(self.tracker.samples), self.tracker.release_index),
+                                        'final')
             early_text = describe(early)
             if early.score == 5:
                 # Short-lived, partial-exit evidence is not a final proof.
@@ -672,7 +776,7 @@ class TrailBrakingApp(QMainWindow):
                     self.pedal_overlap.reset()
                     self.mini_hud.set_pedal_light(None, False)
                     self.mini_hud.clear_line_result()
-                self.status.setText(self.acc.connect_error or "Waiting for ACC physics frame…")
+                self.status.setText(self.acc.connect_error or "Waiting for ACC physics frame\u2026")
             # A lost telemetry feed must not leave old feedback on screen.
             self._apply_hud_command(self._hud_flow.tick(time.monotonic()))
             return
@@ -682,25 +786,33 @@ class TrailBrakingApp(QMainWindow):
         prefix = "SYNTHETIC DEMO" if self.mode == "demo" else "ACC LIVE (EXPERIMENTAL)"
         self.status.setText(f"{prefix} | {sample.speed_kph:.0f} km/h | "
                             f"Brake {sample.brake * 100:.0f}% | "
-                            f"Yaw {np.degrees(sample.yaw_rate):+.1f}°/s")
+                            f"Yaw {np.degrees(sample.yaw_rate):+.1f}\xb0/s")
+        if self.tracker.state == 'braking' and self._corner_gate is not None:
+            corner = self._corner_gate.candidate(time.monotonic())
+            if corner is not None:
+                self._braking_corner = corner
         updates = self.tracker.update(sample)
         for feedback in updates:
             # 0.2.2 immediate feedback and live ACC reader are unchanged.
             # New math runs AFTER the reader/tracker have produced an event.
             completed = (self.tracker.last_completed_event if feedback.phase == "final"
                          else (tuple(self.tracker.samples), self.tracker.release_index))
+            # Resolve the verified corner BEFORE scoring so R is visible
+            # at first release; the later final result uses the same corner.
+            if feedback.phase == "provisional":
+                self._event_corner = (self._corner_gate.candidate(time.monotonic())
+                                      if self._corner_gate is not None else None) or self._braking_corner
             coach = None
             if completed is not None:
                 try:
-                    coach = assess(*completed, phase=feedback.phase, legacy=feedback)
+                    coach = self._assess_with_r(completed, feedback.phase, feedback,
+                                                announce=feedback.phase == 'provisional')
                 except (ValueError, TypeError, OverflowError, FloatingPointError) as exc:
                     self.coaching_status.setText(f"Coaching unavailable: {exc}")
             self.show_feedback(feedback, coach)
             if feedback.phase == "provisional":
                 elapsed = (completed[0][-1].time - completed[0][0].time
                            if completed is not None and completed[0] else 0.0)
-                self._event_corner = (self._corner_gate.candidate(time.monotonic())
-                                      if self._corner_gate is not None else None)
                 self._hud_flow.new_release(self._with_event_corner(describe(coach)), sample.time, elapsed)
                 self._early_exit_checked = False
             if feedback.phase == "final":
@@ -717,6 +829,7 @@ class TrailBrakingApp(QMainWindow):
                         # Preserve main coach result even if older shadow fails.
                         pass
                 self.save_event(feedback, calibration, coach, completed)
+        self._capture_brake_location(graphics)
         # Newest event wins. Never wait for a fully straight vehicle; a new
         # brake automatically hides the previous corner's short feedback.
         self._maybe_revise_early_exit(sample)
@@ -745,13 +858,61 @@ class TrailBrakingApp(QMainWindow):
         self.path_trace.setData(x, y)
         self.yaw_trace.setData(t, yaw)
 
+    def _r_comparison(self, completed, *, announce=False):
+        """Read-only comparison using PRIOR history; never add this event here.
+
+        Keep short-lived HUD comparison separate from the end-of-event logging.
+        No validated car / track / braking location -> no score.
+        """
+        store = self.brake_repeat_memory
+        if store is None or store.blocked:
+            if announce and store is None:
+                self.brake_repeat_status.setText(
+                    'R: WAITING for validated car, track, and braking location (or storage blocked)')
+            return None
+        number = self._repeat_number()
+        if type(number) is not int:
+            if announce:
+                self.brake_repeat_status.setText('R: WAITING for brake location / corner identity; no score')
+            return None
+        if completed is None:
+            return None
+        feat = self._repeat_feature(completed)
+        if feat is None:
+            if announce:
+                self.brake_repeat_status.setText('R: NO VALID BRAKE TRACE for this event; no score')
+            return None
+        comparison = store.compare(number, feat)
+        if announce and comparison is not None:
+            n=comparison['comparable_prior_events']
+            location = (f'position {self._event_r_position:.3f}' if self._r_positional
+                        else f'corner {number}')
+            if comparison['r_index'] is None:
+                self.brake_repeat_status.setText(
+                    f'R: COLLECTING {location} \u2014 {n}/{comparison["required_prior_events"]} comparable earlier brakes; first pass learns')
+            else:
+                self.brake_repeat_status.setText(
+                    f'R: ACTIVE {location} \u2014 {comparison["r_index"]:.2f}/5, '
+                    f'{n} comparable earlier brakes; {comparison["confidence"]} confidence (CONSISTENCY)')
+        return comparison
+
+    def _assess_with_r(self, completed, phase, feedback=None, *, announce=False):
+        comparison = self._r_comparison(completed, announce=announce)
+        r = None if comparison is None else comparison.get('r_index')
+        coach = assess(*completed, phase=phase, legacy=feedback, repeatability_score=r)
+        if comparison is not None:
+            evidence = dict(coach.evidence)
+            evidence['repeatability_comparison'] = comparison
+            coach = replace(coach, evidence=evidence)
+        return coach
+
     def show_feedback(self, feedback: Feedback, coaching=None):
-        old_grade = "–" if feedback.score is None else str(feedback.score)
+        old_grade = "\u2013" if feedback.score is None else str(feedback.score)
         self.legacy_status.setText(
             f"Legacy 0.2.2: {old_grade}/5 | {feedback.label} (comparison only)")
-        grade = "–" if coaching is None or coaching.score is None else str(coaching.score)
+        grade = "\u2013" if coaching is None or coaching.score is None else str(coaching.score)
         prefix = "IMMEDIATE / PROVISIONAL" if feedback.phase == "provisional" else "POST-RELEASE REVIEW"
-        self.rating.setText(f"{grade} / 5  ·  {prefix}")
+        self.rating.setText(f"{grade} / 5  \xb7  {prefix}")
         self.diagnosis.setText(coaching.label if coaching else "ANALYSIS UNAVAILABLE")
         if coaching is None:
             self.detail.setText("Telemetry event received, but coaching calculation failed.")
@@ -768,8 +929,10 @@ class TrailBrakingApp(QMainWindow):
         coverage = f'{weight}% of design weights observed' if isinstance(weight, int) else 'unknown coverage'
         self.coaching_status.setText(
             f"NEW CORNER INDEX: {idx_text} | {coverage} | Evidence: {coaching.confidence}\n"
-            f"{'Exit progress observed' if e.get('exit_verified') else 'Exit not yet verified'}; "
-            "repeatability unmeasured / excluded.\n"
+            f"{'Exit progress observed' if e.get('exit_verified') else 'Exit not yet verified'}; " +
+            ("R: brake-pattern consistency only, NOT pace.\n"
+             if e.get('index_components', {}).get('repeatability') is not None
+             else "R: collecting / not comparable, excluded.\n") +
             "Technique heuristic, not proof of the fastest line.")
         color = ("#b8c2cc" if coaching.score is None else
                  "#37d58e" if coaching.score >= 5 else
@@ -793,6 +956,20 @@ class TrailBrakingApp(QMainWindow):
                                'turn_number': self._event_corner.number,
                                'source': 'RaceIQ experimental ACC segments',
                                'alignment': 'candidate; Windows validation pending'}
+        # Replayable independent R observations; no gameplay controls.
+        # Compare before recording the current event, which cannot grade itself.
+        # Use only the ACC car/track-bound named-corner or position profile.
+        if (completed is not None and self._repeat_number() is not None and
+                self.brake_repeat_memory is not None):
+            try:
+                feature = self._repeat_feature(completed)
+                number = self._repeat_number()
+                if feature is not None and type(number) is int:
+                    entry['repeatability'] = self.brake_repeat_memory.compare(number, feature)
+                    self.brake_repeat_memory.record(number, feature, event_id=name)
+            except (OSError, ValueError, TypeError, OverflowError):
+                # A broken R research path must not interfere with the drive.
+                self.brake_repeat_status.setText('R memory: record failed; inspect history')
         try:
             with open(history, "a", encoding="utf-8") as fp:
                 fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -846,7 +1023,7 @@ class TrailBrakingApp(QMainWindow):
             if self._corner_gate is not None:
                 self._corner_gate.reset()
             self.mini_hud.clear_message()
-            self.rating.setText("– / 5")
+            self.rating.setText("\u2013 / 5")
             self.diagnosis.setText("NEW STINT")
             self.detail.setText("Previous event log archived safely in data/.")
             self.coaching_status.setText("CORNER INDEX 0.3.6.3f: waiting for completed event")

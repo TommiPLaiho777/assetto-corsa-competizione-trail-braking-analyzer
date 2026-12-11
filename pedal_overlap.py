@@ -25,6 +25,13 @@ STRONG_BOTH_THRESHOLD = 0.20
 MEDIUM_BOTH_THRESHOLD = 0.05
 MEDIUM_RED_AFTER_S = 0.36
 LIGHT_RED_AFTER_S = 0.60
+# The live app uses the relaxed policy. Keep standard defaults for older callers.
+# Small throttle tails never trigger red in relaxed mode; short unverified
+# auto-blips remain observations rather than pedal-error warnings.
+RELAXED_GAS_WARNING = 0.08
+RELAXED_BRAKE_WARNING = 0.05
+RELAXED_STRONG_AFTER_S = 0.50
+RELAXED_MEDIUM_AFTER_S = 0.75
 SAMPLE_GAP_RESET_S = 0.75
 DOWNSHIFT_BLIP_SUPPRESSION_S = 0.60
 RED_HOLD_S = 0.85
@@ -60,7 +67,8 @@ class PedalOverlapMonitor:
     known downshift throttle blips from creating false overlap warnings.
     When gear is absent, the module does *not* pretend to detect blips.
     """
-    def __init__(self):
+    def __init__(self, *, relaxed: bool = False):
+        self.relaxed = bool(relaxed)
         self.reset()
 
     def reset(self):
@@ -153,14 +161,18 @@ class PedalOverlapMonitor:
                     self._strong_since = now
             else:
                 self._strong_since = None
-            if filtered_gas >= MEDIUM_BOTH_THRESHOLD and brake >= MEDIUM_BOTH_THRESHOLD:
+            gas_warning = RELAXED_GAS_WARNING if self.relaxed else MEDIUM_BOTH_THRESHOLD
+            brake_warning = RELAXED_BRAKE_WARNING if self.relaxed else MEDIUM_BOTH_THRESHOLD
+            if filtered_gas >= gas_warning and brake >= brake_warning:
                 if self._medium_since is None:
                     self._medium_since = now
             else:
                 self._medium_since = None
-            if ((self._strong_since is not None and now - self._strong_since >= RED_AFTER_S)
-                or (self._medium_since is not None and now - self._medium_since >= MEDIUM_RED_AFTER_S)
-                or overlap_duration >= LIGHT_RED_AFTER_S):
+            strong_after = RELAXED_STRONG_AFTER_S if self.relaxed else RED_AFTER_S
+            medium_after = RELAXED_MEDIUM_AFTER_S if self.relaxed else MEDIUM_RED_AFTER_S
+            if ((self._strong_since is not None and now - self._strong_since + 1e-9 >= strong_after)
+                or (self._medium_since is not None and now - self._medium_since + 1e-9 >= medium_after)
+                or (not self.relaxed and overlap_duration >= LIGHT_RED_AFTER_S)):
                 self._significant = True
             if self._significant:
                 self._flash('red', now, RED_HOLD_S)

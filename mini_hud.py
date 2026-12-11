@@ -71,7 +71,7 @@ class MiniHUD(QWidget):
         self.setObjectName('MiniHUD')
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setWindowTitle('Advanced Trail Braking – Mini HUD')
+        self.setWindowTitle('Advanced Trail Braking \u2013 Mini HUD')
         self.setMinimumSize(630, 155)
         self.resize(680, 165)
         self._drag_origin = None
@@ -85,14 +85,14 @@ class MiniHUD(QWidget):
         # Windows may treat fully transparent blank pixels as mouse-transparent.
         # The brief feedback disappears between corners, so give the user a
         # small *permanently hit-testable* grip for moving the HUD while idle.
-        self.drag_handle = self._control('≡', 'Drag Mini HUD from here')
+        self.drag_handle = self._control('\u2261', 'Drag Mini HUD from here')
         self.drag_handle.setObjectName('MiniDragHandle')
         self.drag_handle.setFixedSize(36, 30)
         self.drag_handle.setCursor(Qt.OpenHandCursor)
         controls.addWidget(self.drag_handle)
         controls.addStretch(1)
-        self.min_button = self._control('−', 'Minimize Mini HUD')
-        self.close_button = self._control('×', 'Close Mini HUD (reopen from detailed window)')
+        self.min_button = self._control('\u2212', 'Minimize Mini HUD')
+        self.close_button = self._control('\xd7', 'Close Mini HUD (reopen from detailed window)')
         self.min_button.clicked.connect(self.showMinimized)
         self.close_button.clicked.connect(self.close)
         controls.addWidget(self.min_button)
@@ -102,7 +102,7 @@ class MiniHUD(QWidget):
         line = QHBoxLayout()
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(14)
-        self.number = QLabel('–')
+        self.number = QLabel('\u2013')
         self.number.setObjectName('MiniNumber')
         self.number.setFixedWidth(150)
         self.number.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -127,7 +127,8 @@ class MiniHUD(QWidget):
         # brake-grade/HUDRhythm feedback timer, and never paint an opaque box.
         self.line_verdict = QLabel('')
         self.line_verdict.setObjectName('MiniLineVerdict')
-        self.line_verdict.setFont(QFont('Segoe UI', 13, QFont.DemiBold))
+        self.line_verdict.setFont(QFont('Segoe UI', 20, QFont.Bold))
+        self.line_verdict.setWordWrap(True)
         self.line_verdict.setStyleSheet('background: transparent; border: none; color: #D2D9E0;')
         self.line_verdict.setVisible(False)
         right.addWidget(self.line_verdict)

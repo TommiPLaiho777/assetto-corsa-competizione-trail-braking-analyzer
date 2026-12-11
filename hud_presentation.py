@@ -88,6 +88,13 @@ def describe(coaching) -> HUDMessage:
     verified = evidence.get('index_version') == INDEX_VERSION and score is not None
     idx = sanitize_score(evidence.get('index_1to5')) if verified else None
     bars = extract_bars(evidence.get('index_components')) if idx is not None else ()
+    if not bars:
+        # R is an independent observed brake-consistency property; it may be
+        # available even when a valid straight-braking event has no trail grade.
+        r_obs = evidence.get('repeatability_comparison')
+        r = sanitize_score(r_obs.get('r_index')) if isinstance(r_obs, dict) else None
+        if r is not None:
+            bars = (None, None, None, None, r)
     return HUDMessage(score, phrase, SCORE_COLORS[score], color,
                       index_value=idx, bars=bars)
 
